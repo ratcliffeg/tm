@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Token usage of the Claude accounts on this machine, from Claude Code's own conversation files
 # (<config dir>/projects/*/*.jsonl; every reply records its token counts). Plain bash and awk.
-#   tm-usage update               re-read the conversations and add today's totals to the history
+#   tm-usage update               read conversations changed since the last update (all of them the
+#                                 first time) and add the totals to the history
 #   tm-usage rows                 the history: day, account, folder, input, output, cache write,
 #                                 cache read, replies (tab-separated); updated first if stale
 #   tm-usage bar <account>        today's tokens for one account, short (for the tmux status bar)
@@ -18,17 +19,26 @@
 set -u
 state="${XDG_STATE_HOME:-$HOME/.local/state}/tm"
 hist="$state/usage.tsv"
+# Incremental scanning. tmux-save runs `update` every minute, and re-reading every conversation
+# each time read 1.3 GB a minute on a busy machine (claude-box read 3.6 TB in 11 days from its
+# hard disk). Now only conversations changed since the last scan are read. Replies from the
+# last few days are kept in a cache, so today's totals are still summed from every reply, not
+# just the changed files. Older days cannot grow (a resumed conversation's new replies land on
+# today), and the history keeps the larger figure, so they stay right.
+cache="$state/usage-recent.tsv"   # account, reply id, day, folder, in, out, cache write, cache read
+mark="$state/usage.scanned"       # touched just before each scan; files older were already read
 
-# scan: one line per reply: account, reply id, local day, folder, input, output, cache write, cache read
+# scan [newer-than-file]: one line per reply: account, reply id, local day, folder, input,
+# output, cache write, cache read. With a file, only conversations modified after it are read.
 scan() {
-    local off acct dir
+    local off acct dir newer="${1:-}"
     # Minutes east of UTC, so replies land on the local day.
     off=$(date +%z | awk '{ s = substr($0, 1, 1) == "-" ? -1 : 1; print s * (substr($0, 2, 2) * 60 + substr($0, 4, 2)) }')
     for acct in work personal local; do
         case $acct in work) dir=$HOME/.claude ;; personal) dir=$HOME/.claude-personal ;; local) dir=$HOME/.claude-local ;; esac
         [ -d "$dir/projects" ] || continue
         # Only reply lines carry "usage":{ outside a string (inside one, the quotes are escaped).
-        find "$dir/projects" -name '*.jsonl' -exec grep -hF '"usage":{' {} + 2>/dev/null |
+        find "$dir/projects" -name '*.jsonl' ${newer:+-newer "$newer"} -exec grep -hF '"usage":{' {} + 2>/dev/null |
             awk -v acct="$acct" -v off="$off" '
             function num(s, key) { return match(s, "\"" key "\":[0-9]+") ? substr(s, RSTART + length(key) + 3, RLENGTH - length(key) - 3) + 0 : 0 }
             function str(s, key) { return match(s, "\"" key "\":\"[^\"]*\"") ? substr(s, RSTART + length(key) + 4, RLENGTH - length(key) - 5) : "" }
@@ -66,20 +76,41 @@ scan() {
 
 update() {
     mkdir -p "$state"
-    local tmp
-    tmp=$(mktemp "$state/.usage.XXXXXX") || return 1
-    # Each reply once, summed per day/account/folder; then merged with the history, keeping
-    # the larger figure, so days whose conversations are gone keep their totals.
-    { scan | awk -F'\t' -v OFS='\t' '!seen[$1 FS $2]++ {
+    # One update at a time: every tmux status bar and the save timer can ask at once.
+    local lock="$state/.usage.lock"
+    if ! mkdir "$lock" 2>/dev/null; then
+        # A lock left by a killed run is cleared after ten minutes.
+        [ -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ] && rmdir "$lock" 2>/dev/null
+        return 0
+    fi
+    local tmp rows newmark since="" cutoff
+    tmp=$(mktemp "$state/.usage.XXXXXX") || { rmdir "$lock"; return 1; }
+    rows=$(mktemp "$state/.rows.XXXXXX") || { rm -f "$tmp"; rmdir "$lock"; return 1; }
+    newmark=$(mktemp "$state/.mark.XXXXXX") || { rm -f "$tmp" "$rows"; rmdir "$lock"; return 1; }
+    # The new mark is backdated a little, so a reply written in the same second as the mark is
+    # read again next time rather than missed (each reply is counted once either way).
+    touch -d "@$(( $(date +%s) - 10 ))" "$newmark" 2>/dev/null || touch -A -000010 "$newmark" 2>/dev/null
+    # Incremental only when everything from the last run is there; otherwise read it all.
+    [ -f "$mark" ] && [ -f "$cache" ] && [ -f "$hist" ] && since=$mark
+    cutoff=$(date -d '3 days ago' +%Y-%m-%d 2>/dev/null || date -v-3d +%Y-%m-%d)
+    # Each reply once (the files repeat some): new replies first, then the cached recent ones.
+    { scan "$since"; [ -n "$since" ] && cat "$cache"; } | awk -F'\t' '!seen[$1 FS $2]++' >"$rows"
+    # Summed per day/account/folder; then merged with the history, keeping the larger figure,
+    # so days whose conversations are gone (or were not re-read this time) keep their totals.
+    { awk -F'\t' -v OFS='\t' '{
             k = $3 OFS $1 OFS $4; i[k] += $5; o[k] += $6; w[k] += $7; r[k] += $8; n[k]++
-        } END { for (k in i) printf "new\t%s\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\n", k, i[k], o[k], w[k], r[k], n[k] }'
+        } END { for (k in i) printf "new\t%s\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\n", k, i[k], o[k], w[k], r[k], n[k] }' "$rows"
       [ -f "$hist" ] && sed 's/^/old\t/' "$hist"; } |
         awk -F'\t' -v OFS='\t' '{
             k = $2 OFS $3 OFS $4
             for (f = 5; f <= 9; f++) if ($f + 0 > v[k, f]) v[k, f] = $f + 0
             keys[k] = 1
         } END { for (k in keys) printf "%s\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\n", k, v[k, 5], v[k, 6], v[k, 7], v[k, 8], v[k, 9] }' |
-        sort >"$tmp" && mv "$tmp" "$hist"
+        sort >"$tmp" && mv "$tmp" "$hist" &&
+        awk -F'\t' -v c="$cutoff" '$3 >= c' "$rows" >"$cache" &&
+        mv "$newmark" "$mark"
+    rm -f "$tmp" "$rows" "$newmark"
+    rmdir "$lock" 2>/dev/null
 }
 
 # rows: the history, refreshed if it's over two minutes old (or missing).

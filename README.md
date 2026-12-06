@@ -128,7 +128,7 @@ the session preview's title shows the tokens for that session's folder today.
   reads, which is most of it); "out" is what it wrote. These are tokens, not money: work and
   personal are usually subscriptions, and local models cost nothing per token.
 - **History:** the every-minute save job adds each day's totals to
-  `~/.local/state/tm/usage.tsv`, so they outlast Claude Code removing old conversations.
+  `~/.local/state/tm/usage.tsv`, so they outlast Claude Code removing old conversations. Each update reads only the conversations changed since the last one (`usage.scanned` marks when that was), with the last three days of replies cached in `usage-recent.tsv`, so the every-minute refresh stays cheap however many conversations a machine keeps.
 - **Other machines:** tm sends `tm-usage` over SSH and runs it there, so they needn't have tm
   installed (installing it adds the history and status bar there too).
 - **Live updates** use fzf's `--listen` (needs an fzf that has it, with API-key support),
