@@ -26,15 +26,42 @@ fi
 # Config dirs to look in: the default work account, the personal account, then the local model.
 config_dirs=("$HOME/.claude" "$HOME/.claude-personal" "$HOME/.claude-local")
 
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
+
+# Print the conversation claude process $2 (config dir $1) is using now.
+# Its sessions/<pid>.json keeps the ID it started with, even after /clear or /resume moves it
+# to another conversation. So take the conversation file in the same project folder that was
+# written last since this claude started, skipping ones another running claude started with.
+current_conversation() {
+  local dir=$1 pid=$2 rec="$1/sessions/$2.json" id started proj f s r claimed=" "
+  id=$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$rec")
+  started=$(sed -n 's/.*"startedAt":\([0-9]*\).*/\1/p' "$rec")
+  for f in "$dir"/projects/*/"$id".jsonl; do [ -f "$f" ] && proj=$(dirname "$f"); done
+  if [ -z "${proj:-}" ] || [ -z "$started" ]; then echo "$id"; return; fi
+  for r in "$dir"/sessions/*.json; do
+    s=$(basename "$r" .json)
+    [ "$s" != "$pid" ] && kill -0 "$s" 2>/dev/null &&
+      claimed+="$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$r") "
+  done
+  while IFS= read -r f; do
+    [ "$(mtime "$f")" -lt $((started / 1000)) ] && break   # newest first: the rest are older
+    s=$(basename "$f" .jsonl)
+    case "$claimed" in *" $s "*) continue ;; esac
+    echo "$s"; return
+  done < <(ls -t "$proj"/*.jsonl 2>/dev/null)
+  echo "$id"
+}
+
 # Find a claude process under $1 (the pane's shell) and print its conversation ID
 # and config dir (empty for the default ~/.claude), tab-separated.
 claude_id() {
   local pid dir
   # The pane's own process may be claude itself (sessions exec it), so check it before its children.
-  for pid in "$1" $(pgrep -P "$1"); do
+  # ps, not pgrep: macOS pgrep leaves out its own ancestors, so a save run from inside a session missed it.
+  for pid in "$1" $(ps -A -o pid= -o ppid= | awk -v p="$1" '$2 == p { print $1 }'); do
     for dir in "${config_dirs[@]}"; do
       if [ -f "$dir/sessions/$pid.json" ]; then
-        printf '%s\t%s' "$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$dir/sessions/$pid.json")" \
+        printf '%s\t%s' "$(current_conversation "$dir" "$pid")" \
           "$([ "$dir" = "$HOME/.claude" ] || echo "$dir")"
         return
       fi
