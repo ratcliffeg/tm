@@ -30,7 +30,8 @@ config_dirs=("$HOME/.claude" "$HOME/.claude-personal" "$HOME/.claude-local")
 # and config dir (empty for the default ~/.claude), tab-separated.
 claude_id() {
   local pid dir
-  for pid in $(pgrep -P "$1"); do
+  # The pane's own process may be claude itself (sessions exec it), so check it before its children.
+  for pid in "$1" $(pgrep -P "$1"); do
     for dir in "${config_dirs[@]}"; do
       if [ -f "$dir/sessions/$pid.json" ]; then
         printf '%s\t%s' "$(sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p' "$dir/sessions/$pid.json")" \
@@ -38,7 +39,7 @@ claude_id() {
         return
       fi
     done
-    claude_id "$pid" && return
+    [ "$pid" != "$1" ] && claude_id "$pid" && return
   done
   return 1
 }
